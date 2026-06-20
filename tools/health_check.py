@@ -23,11 +23,17 @@ The health check performs the following checks:
 Each check returns a status of OK, WARNING, or CRITICAL, along with
 a detail message and optional diagnostic data.
 
+Retry support:
+  Transient failures (network timeouts, connection errors, HTTP 5xx)
+  are retried with configurable backoff. HTTP 4xx responses are never
+  retried as they indicate client-side configuration issues.
+
 Usage:
     python3 health_check.py                  # Check all services
     python3 health_check.py --service backend # Check specific service
     python3 health_check.py --json            # JSON output
     python3 health_check.py --watch           # Continuous monitoring
+    python3 health_check.py --retries 3 --backoff-secs 2  # With retry
 """
 
 import argparse
@@ -65,6 +71,144 @@ MEMORY_THRESHOLD_WARNING = 80
 MEMORY_THRESHOLD_CRITICAL = 90
 
 # ---------------------------------------------------------------------------
+# RETRY LOGIC
+# ---------------------------------------------------------------------------
+
+def _is_retryable_http_status(status_code: int) -> bool:
+    """Return True if the HTTP status code indicates a transient failure."""
+    return status_code >= 500
+
+
+def _is_retryable_exception(exc: Exception) -> bool:
+    """Return True if the exception indicates a transient network failure."""
+    return isinstance(exc, (
+        socket.timeout,
+        ConnectionError,
+        ConnectionRefusedError,
+        ConnectionResetError,
+        ConnectionAbortedError,
+        TimeoutError,
+        OSError,
+    ))
+
+
+def _classify_failure(http_status: int, detail: str, exc: Optional[Exception] = None) -> str:
+    """Classify a failure into a human-readable reason string."""
+    if exc is not None:
+        if isinstance(exc, socket.timeout):
+            return "network_timeout"
+        if isinstance(exc, ConnectionRefusedError):
+            return "connection_refused"
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError)):
+            return "connection_reset"
+        if isinstance(exc, TimeoutError):
+            return "timeout"
+        return f"network_error: {type(exc).__name__}"
+    if http_status >= 500:
+        return f"http_{http_status}_server_error"
+    if http_status >= 400:
+        return f"http_{http_status}_client_error"
+    return "unknown"
+
+
+def retry_check(fn, retries: int = 0, timeout_secs: float = 5.0,
+                backoff_secs: float = 1.0) -> Tuple[Any, List[Dict[str, Any]]]:
+    """
+    Execute a health-check function with retry and backoff.
+
+    The callable ``fn`` must return a tuple of (status, detail, value) where
+    *status* is one of OK / WARNING / CRITICAL.
+
+    Only transient failures are retried:
+      - Network timeouts and connection errors
+      - HTTP 5xx responses
+
+    HTTP 4xx responses are **never** retried.
+
+    Parameters
+    ----------
+    fn : callable
+        The check function to execute.
+    retries : int
+        Maximum number of retry attempts (0 = no retries).
+    timeout_secs : float
+        Per-attempt timeout in seconds (passed to underlying check).
+    backoff_secs : float
+        Base backoff delay in seconds; doubled after each retry.
+
+    Returns
+    -------
+    result : tuple
+        The final (status, detail, value) tuple.
+    attempts : list[dict]
+        Per-attempt metadata: attempt number, elapsed_ms, status, reason.
+    """
+    attempts: List[Dict[str, Any]] = []
+    current_backoff = backoff_secs
+    last_result = None
+
+    for attempt in range(1 + retries):
+        start = time.monotonic()
+        try:
+            result = fn()
+            elapsed_ms = (time.monotonic() - start) * 1000
+            status, detail, value = result
+            last_result = result
+
+            reason = _classify_failure(
+                value if isinstance(value, int) else 0,
+                detail,
+            )
+            # For HTTP checks, value is the status code
+            http_code = value if isinstance(value, int) else 0
+
+            attempts.append({
+                "attempt": attempt + 1,
+                "elapsed_ms": round(elapsed_ms, 2),
+                "status": status,
+                "reason": reason,
+                "http_code": http_code,
+            })
+
+            # Success or non-retryable client error → stop immediately
+            if status == "OK":
+                return result, attempts
+            if http_code and 400 <= http_code < 500:
+                return result, attempts  # 4xx: don't retry
+
+            # Transient failure: retry if attempts remain
+            if attempt < retries:
+                time.sleep(current_backoff)
+                current_backoff *= 2  # exponential backoff
+            else:
+                return result, attempts
+
+        except Exception as exc:
+            elapsed_ms = (time.monotonic() - start) * 1000
+            reason = _classify_failure(0, str(exc), exc)
+            attempts.append({
+                "attempt": attempt + 1,
+                "elapsed_ms": round(elapsed_ms, 2),
+                "status": "CRITICAL",
+                "reason": reason,
+                "http_code": 0,
+            })
+
+            # Only retry network-level errors
+            if not _is_retryable_exception(exc):
+                return ("CRITICAL", str(exc), 0), attempts
+
+            if attempt < retries:
+                time.sleep(current_backoff)
+                current_backoff *= 2
+            else:
+                return ("CRITICAL", str(exc), 0), attempts
+
+    # Should not reach here, but safety net
+    return last_result or ("CRITICAL", "Unknown error", 0), attempts
+
+
+# ---------------------------------------------------------------------------
 # CHECK FUNCTIONS
 # ---------------------------------------------------------------------------
 
@@ -89,6 +233,10 @@ def check_http_service(host: str, port: int, path: str, timeout: int) -> Tuple[s
             detail = f"HTTP {status}: {body[:100]}"
 
         return result, detail, status
+    except socket.timeout as e:
+        return "CRITICAL", f"Connection timeout ({timeout}s)", 0
+    except ConnectionRefusedError:
+        return "CRITICAL", "Connection refused", 0
     except Exception as e:
         return "CRITICAL", str(e), 0
 
@@ -200,10 +348,21 @@ def check_load_average() -> Tuple[str, str, float]:
 # HEALTH CHECK RUNNER
 # ---------------------------------------------------------------------------
 
-def run_health_checks(service: Optional[str] = None, json_output: bool = False) -> Dict[str, Any]:
+def run_health_checks(
+    service: Optional[str] = None,
+    json_output: bool = False,
+    retries: int = 0,
+    timeout_secs: float = 5.0,
+    backoff_secs: float = 1.0,
+) -> Dict[str, Any]:
     results: Dict[str, Any] = {
         "timestamp": datetime.now().isoformat(),
         "hostname": socket.gethostname(),
+        "retry_policy": {
+            "retries": retries,
+            "timeout_secs": timeout_secs,
+            "backoff_secs": backoff_secs,
+        },
         "services": {},
         "infrastructure": {},
         "system": {},
@@ -212,36 +371,79 @@ def run_health_checks(service: Optional[str] = None, json_output: bool = False) 
 
     all_ok = True
 
-    # Check services
+    # Check services (HTTP — with retry support)
     for name, config in SERVICES.items():
         if service and name != service:
             continue
-        status, detail, code = check_http_service(
-            config["host"], config["port"], config["path"], config["timeout"]
+
+        svc_timeout = timeout_secs if timeout_secs else config["timeout"]
+
+        def _http_check(cfg=config, t=svc_timeout):
+            return check_http_service(cfg["host"], cfg["port"], cfg["path"], int(t))
+
+        (status, detail, code), attempts = retry_check(
+            _http_check, retries=retries, timeout_secs=svc_timeout, backoff_secs=backoff_secs
         )
-        results["services"][name] = {
+
+        entry: Dict[str, Any] = {
             "status": status,
             "detail": detail,
             "code": code,
             "endpoint": f"http://{config['host']}:{config['port']}{config['path']}",
         }
+
+        if json_output and retries > 0:
+            entry["attempts"] = attempts
+
+        if not json_output and retries > 0:
+            # Print per-attempt summary to stderr
+            for a in attempts:
+                print(
+                    f"  [attempt {a['attempt']}] {a['status']} "
+                    f"({a['elapsed_ms']:.0f}ms) — {a['reason']}",
+                    file=sys.stderr,
+                )
+
+        results["services"][name] = entry
         if status == "CRITICAL":
             all_ok = False
 
-    # Check infrastructure
+    # Check infrastructure (TCP — with retry support)
     for name, config in INFRASTRUCTURE.items():
         if service and name != service:
             continue
-        status, detail, latency = check_tcp_port(config["host"], config["port"], config["timeout"])
-        results["infrastructure"][name] = {
+
+        infra_timeout = timeout_secs if timeout_secs else config["timeout"]
+
+        def _tcp_check(cfg=config, t=infra_timeout):
+            return check_tcp_port(cfg["host"], cfg["port"], int(t))
+
+        (status, detail, latency), attempts = retry_check(
+            _tcp_check, retries=retries, timeout_secs=infra_timeout, backoff_secs=backoff_secs
+        )
+
+        entry = {
             "status": status,
             "detail": detail,
             "endpoint": f"{config['host']}:{config['port']}",
         }
+
+        if json_output and retries > 0:
+            entry["attempts"] = attempts
+
+        if not json_output and retries > 0:
+            for a in attempts:
+                print(
+                    f"  [attempt {a['attempt']}] {a['status']} "
+                    f"({a['elapsed_ms']:.0f}ms) — {a['reason']}",
+                    file=sys.stderr,
+                )
+
+        results["infrastructure"][name] = entry
         if status == "CRITICAL":
             all_ok = False
 
-    # Check system resources
+    # Check system resources (no retry — local checks)
     disk_status, disk_detail, disk_pct = check_disk_usage()
     results["system"]["disk"] = {"status": disk_status, "detail": disk_detail}
     if disk_status == "CRITICAL":
@@ -280,6 +482,11 @@ def print_health_report(results: Dict[str, Any]):
     print(f"  Host: {results['hostname']}")
     print(f"  Time: {results['timestamp']}")
     print(f"  Overall: {results['overall_status']}")
+    retry_pol = results.get("retry_policy", {})
+    if retry_pol.get("retries", 0) > 0:
+        print(f"  Retry: {retry_pol['retries']} retries, "
+              f"{retry_pol['backoff_secs']}s backoff, "
+              f"{retry_pol['timeout_secs']}s timeout")
     print(f"{'='*60}")
 
     for category, items in [("Services", results["services"]),
@@ -307,6 +514,13 @@ def parse_args():
     parser.add_argument("--watch", "-w", action="store_true", help="Continuous monitoring")
     parser.add_argument("--interval", "-i", type=int, default=30, help="Check interval in seconds")
     parser.add_argument("--output", "-o", help="Output file path")
+    parser.add_argument("--retries", type=int, default=0,
+                        help="Max retry attempts for transient failures (default: 0)")
+    parser.add_argument("--timeout-secs", type=float, default=5.0,
+                        help="Per-attempt timeout in seconds (default: 5.0)")
+    parser.add_argument("--backoff-secs", type=float, default=1.0,
+                        help="Base backoff delay between retries in seconds, "
+                             "doubled after each retry (default: 1.0)")
     return parser.parse_args()
 
 
@@ -317,7 +531,12 @@ def main():
         print(f"Continuous monitoring (interval: {args.interval}s). Press Ctrl+C to stop.")
         try:
             while True:
-                results = run_health_checks(args.service, args.json)
+                results = run_health_checks(
+                    args.service, args.json,
+                    retries=args.retries,
+                    timeout_secs=args.timeout_secs,
+                    backoff_secs=args.backoff_secs,
+                )
                 if args.json:
                     print(json.dumps(results, indent=2))
                 else:
@@ -326,7 +545,12 @@ def main():
         except KeyboardInterrupt:
             print("\nMonitoring stopped")
     else:
-        results = run_health_checks(args.service, args.json)
+        results = run_health_checks(
+            args.service, args.json,
+            retries=args.retries,
+            timeout_secs=args.timeout_secs,
+            backoff_secs=args.backoff_secs,
+        )
         if args.json:
             output = json.dumps(results, indent=2)
             print(output)
@@ -335,10 +559,7 @@ def main():
 
         if args.output:
             with open(args.output, "w") as f:
-                if args.json:
-                    json.dump(results, f, indent=2)
-                else:
-                    json.dump(results, f, indent=2)
+                json.dump(results, f, indent=2)
             print(f"Report saved to {args.output}")
 
         if results["overall_status"] == "DEGRADED":
